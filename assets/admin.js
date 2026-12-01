@@ -1,5 +1,7 @@
 import { BUILT_IN_CARDS, THEME_LABELS, DIFFICULTY_LABELS, forbiddenCount, eligibleCards } from './cards.js?v=2026112705';
-import { createSupabaseClient, randomToken, formatTimer, csvEscape, downloadText, parseCsv, safeFilePart, setAnimatedVisibility, celebrate, updateTimerAlert } from './common.js?v=2026112710';
+import { createSupabaseClient, randomToken, formatTimer, csvEscape, downloadText, parseCsv, safeFilePart, setAnimatedVisibility, celebrate, updateTimerAlert, connectSessionPresence, trackServiceConnection } from './common.js?v=2026120103';
+import { READING_PASSAGES } from './reading-passages.js?v=2026113003';
+import { READING_RATINGS, passageSentences, renderPassage } from './reading.js?v=2026120111';
 
 const $ = (id) => document.getElementById(id);
 const CUSTOM_KEY = 'say-it-custom-cards-v2';
@@ -11,11 +13,225 @@ let timerHandle = null;
 let tickBusy = false;
 let usedCardIds = new Set();
 let refreshHandle = null;
+let stopPresence = null;
 let refreshBusy = false;
 let updateQueue = Promise.resolve();
 let renderedSessionId = null;
 let renderedCardIndex = null;
 let renderedCorrectScore = null;
+let readingFeedbackKey = null;
+let readingFeedbackSaved = '';
+let readingRenderedKey = '';
+let passageDraftDirty = false;
+let activityGeneration = 0;
+let readingBusy = false;
+let tabooVisibilityBusy = false;
+let sessionPauseBusy = false;
+let serviceConnection = null;
+let serviceChannel = null;
+let serviceStatus = 'reconnecting';
+
+function renderServiceConnection(status) {
+  serviceStatus = status;
+  const label = { connected: 'Connected', polling: 'Connected · polling fallback', reconnecting: 'Reconnecting', offline: 'Offline' };
+  $('mentorServiceConnection').textContent = `Service · ${label[status]}`;
+  $('mentorServiceConnection').dataset.state = status;
+  $('toggleSessionPause').disabled = sessionPauseBusy || !activeSession || activeSession.status === 'ended'
+    || !['connected', 'polling'].includes(status);
+}
+
+function feedbackValue() {
+  return {
+    clarity: $('readingClarity').value, pronunciation: $('readingPronunciation').value,
+    pacing: $('readingPacing').value, notes: $('readingNotes').value.trim()
+  };
+}
+
+async function readingAction(action, payload, expectedRevision = activeSession?.reading_revision || 0) {
+  return queueUpdate(async () => {
+    if (!activeSession || !adminToken) throw new Error('The session is no longer available.');
+    try {
+      activeSession = await rpc('admin_reading_action', {
+        p_session_id: activeSession.id, p_admin_token: adminToken,
+        p_expected_revision: expectedRevision, p_action: action, p_payload: payload
+      });
+    } catch (error) {
+      // Reload the revision after conflicts without replacing locally edited feedback.
+      try {
+        activeSession = await rpc('admin_get_game_session', { p_session_id: activeSession.id, p_admin_token: adminToken });
+        renderSession({ preserveEdits: true });
+      } catch (refreshError) {
+        $('connectionStatus').textContent = `Refresh failed: ${refreshError.message}`;
+      }
+      throw error;
+    }
+    renderSession({ preserveEdits: true });
+    return activeSession;
+  });
+}
+
+async function saveReadingFeedback() {
+  if (!readingFeedbackKey || !activeSession?.reading_state?.id) return;
+  const feedback = feedbackValue();
+  if (JSON.stringify(feedback) === readingFeedbackSaved) return;
+  if (readingFeedbackKey !== `${activeSession.id}:${activeSession.reading_state.id}`) {
+    throw new Error('The passage changed in another tab. Copy your unsaved feedback, then load the current passage feedback.');
+  }
+  await readingAction('feedback', feedback);
+  readingFeedbackSaved = JSON.stringify(feedback);
+  $('readingFeedbackStatus').textContent = 'Reading feedback saved privately.';
+}
+
+async function saveSessionNotes({ preserveStaleReading = false } = {}) {
+  if (!preserveStaleReading || !readingFeedbackKey
+    || readingFeedbackKey === `${activeSession.id}:${activeSession.reading_state?.id}`) await saveReadingFeedback();
+  const notes = $('mentorNotes').value.trim();
+  if (notes !== (activeSession.review?.notes || '')) {
+    await patchSession({ review: { ...(activeSession.review || {}), notes } }, { quiet: true });
+  }
+}
+
+function renderReadingSession() {
+  const reading = activeSession.activity === 'reading';
+  const ended = activeSession.status === 'ended';
+  $('activitySelect').value = reading ? 'reading' : 'taboo';
+  $('activitySelect').disabled = ended || readingBusy;
+  $('mentorReading').classList.toggle('is-hidden', !reading);
+  $('tabooControls').classList.toggle('is-hidden', reading);
+  $('tabooScore').classList.toggle('is-hidden', reading);
+  if (!reading) return;
+  const state = activeSession.reading_state || {};
+  const key = `${activeSession.id}:${state.id || ''}`;
+  const feedbackConflict = readingFeedbackKey && readingFeedbackKey !== key
+    && JSON.stringify(feedbackValue()) !== readingFeedbackSaved;
+  $('loadReadingFeedback').classList.toggle('is-hidden', !feedbackConflict);
+  if (feedbackConflict) {
+    $('readingFeedbackStatus').textContent = 'The passage changed in another tab. Your unsaved feedback is kept below. Copy it before loading current feedback.';
+  } else if (readingFeedbackKey !== key) {
+    const feedback = activeSession.review?.reading?.[state.id] || {};
+    for (const [field, id] of [['clarity', 'readingClarity'], ['pronunciation', 'readingPronunciation'], ['pacing', 'readingPacing'], ['notes', 'readingNotes']]) {
+      $(id).value = feedback[field] || '';
+    }
+    readingFeedbackKey = state.id ? key : null;
+    readingFeedbackSaved = JSON.stringify(feedbackValue());
+    $('readingFeedbackStatus').textContent = '';
+  }
+  const renderKey = `${key}:${state.highlight}:${ended}`;
+  if (renderKey !== readingRenderedKey) {
+    $('mentorPassageTitle').textContent = state.title || 'No passage selected';
+    renderPassage($('mentorPassage'), state.sentences || [], state.highlight,
+      ended ? null : index => runReadingAction(() => readingAction('highlight', { index })));
+    const source = READING_PASSAGES.find(passage => passage.id === state.source_id);
+    $('readingFocus').replaceChildren(...(source?.focus || []).map(text => Object.assign(document.createElement('li'), { textContent: text })));
+    $('readingChallengeWords').textContent = source ? `Challenge words: ${source.challengeWords.join(', ')}` : 'Custom passage: use your own coaching notes.';
+    readingRenderedKey = renderKey;
+  }
+  $('readingVisibility').textContent = activeSession.paused ? 'Session paused · prepared privately'
+    : state.visible && !ended ? 'Visible to mentee' : 'Hidden from mentee';
+  $('togglePassage').textContent = state.visible ? 'Hide passage' : 'Show passage';
+  $('togglePassage').setAttribute('aria-pressed', String(Boolean(state.visible)));
+  $('togglePassage').setAttribute('aria-label', state.visible ? 'Hide passage from mentee' : 'Show passage to mentee');
+  $('togglePassage').disabled = !state.id || ended || readingBusy;
+  $('clearHighlight').disabled = !state.id || ended || readingBusy;
+  $('focusReadingSentence').disabled = !state.visible || !Number.isInteger(state.highlight)
+    || ended || readingBusy || activeSession.paused;
+  $('selectPassage').disabled = ended || readingBusy;
+  $('saveReadingFeedback').disabled = !state.id || readingBusy;
+  document.querySelectorAll('#readingCues button').forEach(button => { button.disabled = !state.visible || ended || readingBusy || activeSession.paused; });
+  document.querySelectorAll('#mentorPassage button').forEach(button => { button.disabled = ended || readingBusy; });
+}
+
+async function runReadingAction(work) {
+  if (readingBusy) return;
+  readingBusy = true;
+  renderReadingSession();
+  $('readingActionStatus').textContent = 'Saving…';
+  try {
+    await work();
+    $('readingActionStatus').textContent = activeSession.paused ? 'Saved · prepared privately' : 'Saved · mentee screen updated';
+  } catch (error) {
+    $('readingActionStatus').textContent = error.message || 'Reading update failed. Please try again.';
+    toast(error.message || 'Reading update failed.');
+  } finally {
+    readingBusy = false;
+    renderReadingSession();
+  }
+}
+
+function initReadingControls() {
+  for (const passage of READING_PASSAGES) {
+    $('passageSelect').append(Object.assign(document.createElement('option'), {
+      value: passage.id, textContent: `${passage.title} · ${passage.level}`
+    }));
+  }
+  for (const id of ['readingClarity', 'readingPronunciation', 'readingPacing']) {
+    $(id).replaceChildren(...READING_RATINGS.map(([value, textContent]) => Object.assign(document.createElement('option'), { value, textContent })));
+    $(id).addEventListener('change', () => { $('readingFeedbackStatus').textContent = 'Unsaved feedback'; });
+  }
+  $('readingNotes').addEventListener('input', () => { $('readingFeedbackStatus').textContent = 'Unsaved feedback'; });
+  $('passageSelect').addEventListener('change', () => {
+    if (passageDraftDirty && !confirm('Replace the unused passage draft?')) {
+      $('passageSelect').value = '';
+      return;
+    }
+    const passage = READING_PASSAGES.find(item => item.id === $('passageSelect').value);
+    $('readingTitle').value = passage?.title || '';
+    $('readingText').value = passage?.text || '';
+    $('passageDetails').textContent = passage ? `${passage.level} · ${passage.difficulty} · ${passage.text.trim().split(/\s+/).length} words` : 'Custom passage · current session only';
+    passageDraftDirty = true;
+  });
+  for (const id of ['readingTitle', 'readingText']) $(id).addEventListener('input', () => {
+    passageDraftDirty = true;
+    $('passageSelect').value = '';
+    $('passageDetails').textContent = 'Custom passage · current session only';
+  });
+  $('activitySelect').addEventListener('change', () => {
+    const activity = $('activitySelect').value;
+    runReadingAction(async () => {
+      await saveSessionNotes({ preserveStaleReading: activity === 'reading' });
+      if (activeSession.activity !== 'reading' && activeSession.pending_mentee_action) await drawCard();
+      activityGeneration += 1;
+      stopLocalTimer();
+      try {
+        await readingAction('switch', { activity });
+      } finally {
+        if (activeSession?.timer_running && activeSession.activity !== 'reading') startLocalTimer();
+      }
+    });
+  });
+  $('selectPassage').addEventListener('click', () => runReadingAction(async () => {
+    const title = $('readingTitle').value.trim();
+    const text = $('readingText').value;
+    if (!title || title.length > 160) throw new Error('Enter a passage title between 1 and 160 characters.');
+    const sentences = passageSentences(text);
+    await saveReadingFeedback();
+    await readingAction('select', { title, text, sentences, source_id: $('passageSelect').value || null });
+    passageDraftDirty = false;
+  }));
+  $('togglePassage').addEventListener('click', () => runReadingAction(() => readingAction('visibility', { visible: !activeSession.reading_state?.visible })));
+  $('clearHighlight').addEventListener('click', () => runReadingAction(() => readingAction('highlight', { index: null })));
+  $('focusReadingSentence').addEventListener('click', () => runReadingAction(() => readingAction('focus', {})));
+  $('saveReadingFeedback').addEventListener('click', () => runReadingAction(saveReadingFeedback));
+  $('loadReadingFeedback').addEventListener('click', () => {
+    if (!confirm('Discard the displayed unsaved feedback and load feedback for the current passage?')) return;
+    readingFeedbackKey = null;
+    renderReadingSession();
+  });
+  $('readingCues').addEventListener('click', event => {
+    const button = event.target.closest('button[data-cue]');
+    if (button) runReadingAction(async () => {
+      await readingAction('cue', { cue: button.dataset.cue });
+      toast(`Cue sent: ${button.dataset.cue}`);
+    });
+  });
+  window.addEventListener('beforeunload', event => {
+    if (passageDraftDirty || (readingFeedbackKey && JSON.stringify(feedbackValue()) !== readingFeedbackSaved)
+      || (activeSession && $('mentorNotes').value.trim() !== (activeSession.review?.notes || ''))) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+}
 
 function showOnly(panel) {
   ['loadingPanel', 'authPanel', 'setupPanel', 'livePanel'].forEach((id) => $(id).classList.toggle('is-hidden', id !== panel));
@@ -81,9 +297,15 @@ function chooseCard(theme, difficulty) {
 }
 
 async function rpc(name, parameters) {
-  const { data, error } = await supabaseClient.rpc(name, parameters);
-  if (error) throw error;
-  return data;
+  let result;
+  try { result = await supabaseClient.rpc(name, parameters); }
+  catch (error) { serviceConnection?.failed(); throw error; }
+  if (result.error) {
+    if (/fetch|network|offline|timeout|load failed|connection/i.test(result.error.message || '')) serviceConnection?.failed();
+    throw result.error;
+  }
+  serviceConnection?.succeeded();
+  return result.data;
 }
 
 function queueUpdate(work) {
@@ -92,7 +314,7 @@ function queueUpdate(work) {
   return result;
 }
 
-async function patchSession(patch, { quiet = false, cardIndex = typeof patch === 'function' || 'current_card' in patch || 'timer_remaining' in patch || ('timer_running' in patch && !('status' in patch)) ? activeSession?.card_index : null } = {}) {
+async function patchSession(patch, { quiet = false, cardIndex = typeof patch === 'function' || 'current_card' in patch || 'timer_remaining' in patch || ('timer_running' in patch && !('status' in patch)) ? activeSession?.card_index : null, pauseRevision = activeSession?.pause_revision || 0 } = {}) {
   try {
     const updated = await queueUpdate(async () => {
       if (!activeSession || !adminToken) throw new Error('The session is no longer available.');
@@ -102,12 +324,12 @@ async function patchSession(patch, { quiet = false, cardIndex = typeof patch ===
       activeSession = await rpc('admin_patch_game_session', {
         p_session_id: activeSession.id,
         p_admin_token: adminToken,
-        p_patch: changes
+        p_patch: { ...changes, _pause_revision: pauseRevision, ...(cardIndex !== null ? { _card_index: cardIndex } : {}) }
       });
       renderSession({ preserveEdits: true });
       return activeSession;
     });
-    if (!quiet && updated) $('connectionStatus').textContent = 'Saved · engineer screen updated';
+    if (!quiet && updated) $('connectionStatus').textContent = activeSession.paused ? 'Saved · prepared privately' : 'Saved · engineer screen updated';
     return updated;
   } catch (error) {
     $('connectionStatus').textContent = 'Update failed';
@@ -126,7 +348,7 @@ async function loadSession(id) {
   mentorCardView = 'hidden';
   showOnly('livePanel');
   renderSession();
-  if (activeSession.timer_running) startLocalTimer();
+  if (activeSession.timer_running && !activeSession.paused) startLocalTimer();
   startSessionRefresh();
 }
 
@@ -162,7 +384,7 @@ function renderSession({ preserveEdits = false } = {}) {
   if (!activeSession) return;
   const sameSession = renderedSessionId === activeSession.id;
   const sameCard = sameSession && renderedCardIndex === activeSession.card_index;
-  if (sameSession && activeSession.score_correct > renderedCorrectScore) celebrate($('mentorActions'));
+  if (sameSession && !activeSession.paused && activeSession.score_correct > renderedCorrectScore) celebrate($('mentorActions'));
   if (!sameCard) mentorCardView = 'hidden';
   renderedSessionId = activeSession.id;
   renderedCardIndex = activeSession.card_index;
@@ -189,17 +411,30 @@ function renderSession({ preserveEdits = false } = {}) {
   const hasCard = Boolean(card.target);
   const waiting = activeSession.phase === 'waiting' && activeSession.status !== 'ended';
   const ended = activeSession.status === 'ended';
-  const canPlay = hasCard && !waiting && !ended;
+  const reading = activeSession.activity === 'reading';
+  const canPlay = hasCard && !waiting && !ended && !reading;
+  const menteeCardVisible = card.card_visible !== false;
+  $('tabooVisibility').textContent = activeSession.paused ? 'Session paused · prepared privately'
+    : canPlay && menteeCardVisible ? 'Visible to mentee' : 'Hidden from mentee';
+  $('toggleMenteeCard').textContent = menteeCardVisible ? 'Hide Taboo card' : 'Show Taboo card';
+  $('toggleMenteeCard').setAttribute('aria-pressed', String(menteeCardVisible));
+  $('toggleMenteeCard').setAttribute('aria-label', menteeCardVisible ? 'Hide Taboo card from mentee' : 'Show Taboo card to mentee');
+  $('toggleMenteeCard').disabled = !canPlay || tabooVisibilityBusy;
+  $('mentorCardHelp').textContent = activeSession.paused ? 'The session is paused. You can prepare this card privately before resuming.'
+    : menteeCardVisible
+    ? 'The engineer can see the card. Reveal it only when you need to check or coach.'
+    : 'The card is hidden from the mentee. You can still reveal it here to check or coach.';
   $('mentorWaitingCard').classList.toggle('is-hidden', !waiting);
-  $('startSession').classList.toggle('is-hidden', !waiting);
-  $('startSession').disabled = !waiting;
-  $('launchStatus').textContent = ended ? 'Session ended' : waiting ? `Waiting for ${activeSession.engineer_name || 'the engineer'}` : 'Session in progress';
+  $('startSession').classList.toggle('is-hidden', !waiting || reading);
+  $('startSession').disabled = !waiting || reading;
+  $('launchStatus').textContent = ended ? 'Session ended' : activeSession.paused ? 'Session paused'
+    : reading ? 'Reading aloud' : waiting ? `Waiting for ${activeSession.engineer_name || 'the engineer'}` : 'Session in progress';
   $('toggleWords').disabled = !canPlay;
   $('toggleForbidden').disabled = !canPlay;
   $('toggleClue').disabled = !canPlay;
-  $('correctCard').disabled = !canPlay;
-  $('skipCard').disabled = !canPlay;
-  $('tabooCard').disabled = !canPlay;
+  $('correctCard').disabled = !canPlay || activeSession.paused;
+  $('skipCard').disabled = !canPlay || activeSession.paused;
+  $('tabooCard').disabled = !canPlay || activeSession.paused;
   $('nextCard').disabled = !canPlay;
   const showingCard = mentorCardView !== 'hidden' && hasCard;
   const showingFullCard = mentorCardView === 'full';
@@ -226,35 +461,49 @@ function renderSession({ preserveEdits = false } = {}) {
     $('forbiddenWords').replaceChildren(...card.forbidden.map((word) => Object.assign(document.createElement('span'), { textContent: word })));
     $('modelExplanation').textContent = card.explanation || 'Ask the engineer to explain the purpose, context and next step clearly.';
   }
-  $('connectionStatus').textContent = activeSession.status === 'ended' ? 'Session ended' : 'Connected · changes sync live';
+  $('connectionStatus').textContent = activeSession.status === 'ended' ? 'Session ended' : 'Changes save automatically';
   $('endSession').disabled = ended;
-  $('applyChallenge').disabled = ended || waiting;
-  $('startTimer').disabled = !canPlay;
-  $('pauseTimer').disabled = !canPlay;
+  $('sessionPauseStatus').classList.toggle('is-hidden', !activeSession.paused || ended);
+  $('toggleSessionPause').textContent = activeSession.paused ? 'Resume session' : 'Pause session';
+  $('toggleSessionPause').setAttribute('aria-pressed', String(Boolean(activeSession.paused)));
+  $('toggleSessionPause').disabled = ended || sessionPauseBusy
+    || (serviceConnection && !['connected', 'polling'].includes(serviceStatus));
+  $('newSession').classList.toggle('is-hidden', !ended);
+  $('applyChallenge').disabled = ended || waiting || reading;
+  $('startTimer').disabled = !canPlay || activeSession.paused;
+  $('pauseTimer').disabled = !canPlay || activeSession.paused;
+  $('timerHelp').textContent = activeSession.paused
+    ? 'Sets the prepared timer duration without starting it. Resume restarts only a timer that was running before Pause.'
+    : 'Starts the timer and shows it to the engineer. While running, adds time.';
   $('resetTimer').disabled = !canPlay;
   $('customTimerSeconds').disabled = !canPlay;
   $('useCustomTimer').disabled = !canPlay;
   $('timer30').disabled = !canPlay;
   $('timer20').disabled = !canPlay;
   $('timer10').disabled = !canPlay;
+  renderReadingSession();
 }
 
-async function drawCard(overrides = {}, outcome = null, expectedIndex = activeSession?.card_index) {
+async function drawCard(overrides = {}, outcome = null, expectedIndex = activeSession?.card_index, pauseRevision = activeSession?.pause_revision || 0) {
   await queueUpdate(async () => {
     if (!activeSession || !adminToken) throw new Error('The session is no longer available.');
+    if (activeSession.activity === 'reading') throw new Error('Switch to Taboo before showing a card.');
+    if (activeSession.paused && outcome) throw new Error('Resume the session before scoring.');
+    if ((activeSession.pause_revision || 0) !== pauseRevision) throw new Error('The pause state changed. Please try again.');
     if (activeSession.card_index !== expectedIndex) throw new Error('The card has already changed.');
     const mode = overrides.mode || activeSession.mode;
     const difficulty = overrides.difficulty || activeSession.difficulty;
     const card = {
       ...chooseCard(mode, difficulty),
       clue_shown: false,
+      card_visible: true,
       timer_visible: activeSession.current_card?.timer_visible === true
     };
     activeSession = await rpc('admin_advance_game_session', {
       p_session_id: activeSession.id,
       p_admin_token: adminToken,
       p_card_index: expectedIndex,
-      p_next_card: card,
+      p_next_card: { ...card, _pause_revision: pauseRevision },
       p_outcome: outcome,
       p_mode: mode,
       p_difficulty: difficulty
@@ -262,12 +511,65 @@ async function drawCard(overrides = {}, outcome = null, expectedIndex = activeSe
     mentorCardView = 'hidden';
     stopLocalTimer();
     renderSession({ preserveEdits: true });
-    if (activeSession.timer_running) startLocalTimer();
+    if (activeSession.timer_running && !activeSession.paused) startLocalTimer();
   });
 }
 
 async function scoreAndAdvance(kind) {
   await drawCard({}, kind);
+}
+
+async function toggleMenteeCard() {
+  if (tabooVisibilityBusy) return;
+  const sessionId = activeSession?.id;
+  const cardIndex = activeSession?.card_index;
+  tabooVisibilityBusy = true;
+  renderSession({ preserveEdits: true });
+  try {
+    await queueUpdate(async () => {
+      if (!activeSession || activeSession.id !== sessionId || activeSession.card_index !== cardIndex) {
+        throw new Error('The card changed. Please try again.');
+      }
+      activeSession = await rpc('admin_set_taboo_visibility', {
+        p_session_id: sessionId, p_admin_token: adminToken, p_card_index: cardIndex,
+        p_visible: activeSession.current_card?.card_visible === false
+      });
+      renderSession({ preserveEdits: true });
+    });
+  } finally {
+    tabooVisibilityBusy = false;
+    renderSession({ preserveEdits: true });
+  }
+}
+
+async function toggleSessionPause() {
+  if (sessionPauseBusy || !activeSession) return;
+  const sessionId = activeSession.id;
+  const revision = activeSession.pause_revision || 0;
+  const paused = !activeSession.paused;
+  sessionPauseBusy = true;
+  activityGeneration += 1;
+  stopLocalTimer();
+  renderSession({ preserveEdits: true });
+  try {
+    await queueUpdate(async () => {
+      if (!activeSession || activeSession.id !== sessionId) throw new Error('The session changed.');
+      activeSession = await rpc('admin_set_session_paused', {
+        p_session_id: sessionId, p_admin_token: adminToken,
+        p_expected_pause_revision: revision, p_paused: paused
+      });
+    });
+  } catch (error) {
+    if (activeSession?.id === sessionId) {
+      try { activeSession = await rpc('admin_get_game_session', { p_session_id: sessionId, p_admin_token: adminToken }); }
+      catch (refreshError) { $('connectionStatus').textContent = `Refresh failed: ${refreshError.message}`; }
+    }
+    throw error;
+  } finally {
+    sessionPauseBusy = false;
+    renderSession({ preserveEdits: true });
+    if (activeSession?.timer_running && !activeSession.paused && activeSession.activity !== 'reading') startLocalTimer();
+  }
 }
 
 function onUpdate(id, handler) {
@@ -282,11 +584,41 @@ function onUpdate(id, handler) {
 function stopSessionRefresh() {
   if (refreshHandle) clearInterval(refreshHandle);
   refreshHandle = null;
+  serviceConnection?.dispose();
+  serviceConnection = null;
+  if (serviceChannel) {
+    const channel = serviceChannel;
+    serviceChannel = null;
+    void supabaseClient.removeChannel(channel).then(result => {
+      if (result !== 'ok') console.error('Could not close the service connection channel.');
+    }).catch(error => console.error(error));
+  }
+  if (stopPresence) {
+    void stopPresence();
+    stopPresence = null;
+  }
 }
 
 function startSessionRefresh() {
   stopSessionRefresh();
   const sessionId = activeSession.id;
+  const tracker = trackServiceConnection(renderServiceConnection, () => { void refresh(); });
+  serviceConnection = tracker;
+  serviceChannel = supabaseClient.channel(`session:${sessionId}`)
+    .on('broadcast', { event: 'session_changed' }, () => { void refresh(); })
+    .subscribe(status => { tracker.realtime(status); });
+  const badge = $('menteeConnection');
+  badge.textContent = 'Mentee · checking connection…';
+  badge.classList.remove('is-connected');
+  stopPresence = connectSessionPresence(supabaseClient, sessionId, 'mentor', (status) => {
+    badge.textContent = status === 'connected' ? 'Mentee · Connected'
+      : status === 'waiting' ? 'Mentee · Not connected' : 'Mentee · Connection status unavailable';
+    badge.classList.toggle('is-connected', status === 'connected');
+  }, (error) => {
+    console.error(error);
+    badge.textContent = 'Mentee · Connection status unavailable';
+    badge.classList.remove('is-connected');
+  });
   async function refresh() {
     if (refreshBusy || !activeSession || activeSession.id !== sessionId) return;
     refreshBusy = true;
@@ -296,11 +628,14 @@ function startSessionRefresh() {
         const data = await rpc('admin_get_game_session', { p_session_id: sessionId, p_admin_token: adminToken });
         if (!activeSession || activeSession.id !== sessionId) return;
         if (data.updated_at !== activeSession.updated_at) {
+          const pauseChanged = data.pause_revision !== activeSession.pause_revision;
           activeSession = data;
+          if (pauseChanged) { activityGeneration += 1; stopLocalTimer(); }
           renderSession({ preserveEdits: true });
         }
+        if (activeSession.timer_running && !activeSession.paused && !timerHandle && activeSession.activity !== 'reading') startLocalTimer();
       });
-      if (activeSession?.id === sessionId && activeSession.pending_mentee_action) {
+      if (activeSession?.id === sessionId && activeSession.activity !== 'reading' && activeSession.pending_mentee_action) {
         await drawCard({}, null, activeSession.card_index);
       }
     } catch (error) {
@@ -320,16 +655,19 @@ function stopLocalTimer() {
 function startLocalTimer() {
   stopLocalTimer();
   timerHandle = setInterval(async () => {
-    if (tickBusy || !activeSession?.timer_running) return;
+    if (tickBusy || !activeSession?.timer_running || activeSession.paused || activeSession.activity === 'reading') return;
     const cardIndex = activeSession.card_index;
     const sessionId = activeSession.id;
+    const generation = activityGeneration;
+    const pauseRevision = activeSession.pause_revision || 0;
     tickBusy = true;
     try {
       const updated = await patchSession((session) => {
-        if (session.id !== sessionId || session.card_index !== cardIndex || !session.timer_running) return null;
+        if (session.id !== sessionId || session.card_index !== cardIndex || !session.timer_running
+          || session.paused || session.activity === 'reading' || generation !== activityGeneration) return null;
         const remaining = Math.max(0, Number(session.timer_remaining) - 1);
         return { timer_remaining: remaining, timer_running: remaining > 0 };
-      }, { quiet: true, cardIndex: null });
+      }, { quiet: true, cardIndex: null, pauseRevision });
       if (updated && updated.timer_remaining === 0 && activeSession?.card_index === cardIndex && !activeSession.timer_running) {
         stopLocalTimer();
         toast('Time is up.');
@@ -352,7 +690,7 @@ async function useTimerSeconds(seconds) {
     return {
       timer_seconds: session.timer_running ? session.timer_seconds : seconds,
       timer_remaining: remaining,
-      timer_running: true,
+      timer_running: !session.paused,
       current_card: { ...session.current_card, timer_visible: true }
     };
   });
@@ -388,6 +726,33 @@ async function createLiveSession(event) {
   } finally { setBusy(button, false, 'Creating…'); }
 }
 
+async function beginNewSession() {
+  if (!activeSession || activeSession.status !== 'ended') throw new Error('End the current session before creating a new one.');
+  if (passageDraftDirty && !confirm('Discard the unused passage draft and create a new session?')) return;
+  await saveReadingFeedback();
+  const notes = $('mentorNotes').value.trim();
+  if (notes !== (activeSession.review?.notes || '')) {
+    await patchSession({ review: { ...(activeSession.review || {}), notes } }, { quiet: true });
+  }
+  stopLocalTimer();
+  stopSessionRefresh();
+  activeSession = null;
+  adminToken = '';
+  mentorCardView = 'hidden';
+  usedCardIds.clear();
+  readingFeedbackKey = null;
+  readingRenderedKey = '';
+  passageDraftDirty = false;
+  $('readingTitle').value = '';
+  $('readingText').value = '';
+  $('passageSelect').value = '';
+  $('sessionForm').reset();
+  $('setupError').textContent = '';
+  history.replaceState({}, '', 'admin.html');
+  showOnly('setupPanel');
+  $('engineerName').focus();
+}
+
 function escapeCsvRows(rows) { return rows.map((row) => row.map(csvEscape).join(',')).join('\n'); }
 
 function exportSummary() {
@@ -404,6 +769,12 @@ function exportSummary() {
     ['Observations', (activeSession.observations || []).join('; ')],
     ['Mentor notes', activeSession.review?.notes || '']
   ];
+  for (const feedback of Object.values(activeSession.review?.reading || {})) {
+    rows.push([], ['Reading passage', feedback.title],
+      ['Clarity', feedback.clarity || 'Not assessed'],
+      ['Pronunciation', feedback.pronunciation || 'Not assessed'],
+      ['Pacing', feedback.pacing || 'Not assessed'], ['Reading notes', feedback.notes || '']);
+  }
   downloadText(`say-it-${safeFilePart(activeSession.engineer_name)}-${new Date().toISOString().slice(0, 10)}.csv`, `\ufeff${escapeCsvRows(rows)}`, 'text/csv;charset=utf-8');
 }
 
@@ -484,6 +855,9 @@ function wireEvents() {
   });
   $('signOut').addEventListener('click', async () => { await supabaseClient.auth.signOut(); history.replaceState({}, '', 'admin.html'); });
   $('sessionForm').addEventListener('submit', createLiveSession);
+  onUpdate('newSession', beginNewSession);
+  onUpdate('toggleMenteeCard', toggleMenteeCard);
+  onUpdate('toggleSessionPause', toggleSessionPause);
   $('toggleWords').addEventListener('click', () => { mentorCardView = mentorCardView === 'full' ? 'hidden' : 'full'; renderSession({ preserveEdits: true }); });
   $('toggleForbidden').addEventListener('click', () => { mentorCardView = mentorCardView === 'forbidden' ? 'hidden' : 'forbidden'; renderSession({ preserveEdits: true }); });
   onUpdate('toggleClue', () => patchSession((session) => ({ current_card: { ...session.current_card, clue_shown: session.current_card.clue_shown !== true } })));
@@ -500,7 +874,7 @@ function wireEvents() {
     setBusy(button, true, 'Starting…');
     try {
       await drawCard();
-      toast('Session started. The first card is now visible to the engineer.');
+      toast(activeSession.paused ? 'First card prepared privately. Resume when ready.' : 'Session started. The first card is now visible to the engineer.');
     } catch (error) {
       toast(error.message || 'The session could not be started.');
     } finally {
@@ -510,6 +884,7 @@ function wireEvents() {
   onUpdate('startTimer', async () => {
     const updated = await patchSession((session) => {
       if (session.timer_seconds === 0) throw new Error('Choose a timer duration first.');
+      if (session.paused) throw new Error('Resume the session before starting the timer.');
       return { timer_running: true, timer_remaining: session.timer_remaining > 0 ? session.timer_remaining : session.timer_seconds };
     });
     if (updated?.timer_running && !timerHandle) startLocalTimer();
@@ -522,6 +897,7 @@ function wireEvents() {
   onUpdate('timer10', () => useTimerSeconds(10));
   onUpdate('endSession', async () => {
     if (!confirm('End this live session? The engineer will see a completion screen.')) return;
+    await saveSessionNotes();
     stopLocalTimer();
     await patchSession({ status: 'ended', phase: 'ended', timer_running: false });
     stopSessionRefresh();
@@ -535,7 +911,7 @@ function wireEvents() {
     await patchSession({ observations: [...notes] }, { quiet: true });
   });
   onUpdate('saveNotes', async () => {
-    await patchSession({ review: { ...(activeSession.review || {}), notes: $('mentorNotes').value.trim() } }, { quiet: true });
+    await saveSessionNotes();
     $('saveStatus').textContent = 'Saved';
     setTimeout(() => { $('saveStatus').textContent = ''; }, 1800);
   });
@@ -549,6 +925,7 @@ function wireEvents() {
 }
 
 async function init() {
+  initReadingControls();
   wireEvents();
   renderCustomCount();
   try {

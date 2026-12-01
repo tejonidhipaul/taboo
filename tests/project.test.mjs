@@ -5,10 +5,54 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { BUILT_IN_CARDS, forbiddenCount, eligibleCards } from '../assets/cards.js';
-import { fitTextToWidth, formatTimer, parseCsv, setAnimatedVisibility, updateTimerAlert } from '../assets/common.js';
+import { fitTextToWidth, formatTimer, parseCsv, setAnimatedVisibility, updateTimerAlert, connectSessionPresence } from '../assets/common.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
+
+test('session presence reports mentee joins, leaves, reconnects and multiple tabs', async () => {
+  let sync, subscription, presence = {};
+  const statuses = [], errors = [], tracked = [];
+  const channel = {
+    on(type, filter, callback) { sync = callback; return this; },
+    subscribe(callback) { subscription = callback; return this; },
+    presenceState: () => presence,
+    async track(payload) { tracked.push(payload); return 'ok'; }
+  };
+  const client = {
+    channel(name) { assert.equal(name, 'session:test:presence'); return channel; },
+    async removeChannel(value) { assert.equal(value, channel); return 'ok'; }
+  };
+  const stop = connectSessionPresence(client, 'test', 'mentor', value => statuses.push(value), error => errors.push(error));
+  await subscription('SUBSCRIBED');
+  assert.equal(statuses.at(-1), 'waiting');
+  presence = { tab1: [{ role: 'mentee' }], tab2: [{ role: 'mentee' }] };
+  sync();
+  assert.equal(statuses.at(-1), 'connected');
+  delete presence.tab1;
+  sync();
+  assert.equal(statuses.at(-1), 'connected');
+  presence = {};
+  sync();
+  assert.equal(statuses.at(-1), 'waiting');
+  await subscription('CHANNEL_ERROR');
+  assert.equal(statuses.at(-1), 'unavailable');
+  assert.equal(errors.length, 1);
+  await subscription('SUBSCRIBED');
+  assert.equal(statuses.at(-1), 'waiting');
+  await stop();
+  const count = statuses.length;
+  sync();
+  assert.equal(statuses.length, count);
+  const stopMentee = connectSessionPresence(client, 'test', 'mentee', () => {}, error => errors.push(error));
+  await subscription('SUBSCRIBED');
+  await subscription('SUBSCRIBED');
+  assert.deepEqual(tracked, [{ role: 'mentee' }, { role: 'mentee' }]);
+  channel.track = async () => 'timed out';
+  await subscription('SUBSCRIBED');
+  assert.match(errors.at(-1).message, /Could not share mentee connection/);
+  await stopMentee();
+});
 
 test('card text shrinks only when needed and restores its size when space increases', () => {
   const previous = globalThis.getComputedStyle;
@@ -32,14 +76,14 @@ test('card text shrinks only when needed and restores its size when space increa
 test('visibility transitions handle rapid changes and reduced motion', () => {
   const previousWindow = globalThis.window;
   let reducedMotion = false;
-  globalThis.window = { matchMedia: () => ({ matches: reducedMotion }) };
+  globalThis.window = { matchMedia: () => ({ matches: reducedMotion }), getComputedStyle: () => ({ opacity: '0.4' }) };
   const classes = new Set(['is-hidden']);
   const animations = [];
   const element = {
     classList: { contains: (name) => classes.has(name), add: (name) => classes.add(name), remove: (name) => classes.delete(name) },
     setAttribute(name, value) { this[name] = value; },
-    animate() {
-      const animation = { cancel() { this.cancelled = true; } };
+    animate(frames) {
+      const animation = { frames, cancel() { this.cancelled = true; } };
       animations.push(animation);
       return animation;
     }
@@ -51,9 +95,11 @@ test('visibility transitions handle rapid changes and reduced motion', () => {
     let cleared = false;
     setAnimatedVisibility(element, false, { onHidden: () => { cleared = true; } });
     assert.equal(animations[0].cancelled, true);
+    assert.deepEqual(animations[1].frames, [{ opacity: '0.4' }, { opacity: 0 }]);
     assert.equal(element['aria-hidden'], 'true');
     setAnimatedVisibility(element, true);
     assert.equal(animations[1].cancelled, true);
+    assert.deepEqual(animations[2].frames, [{ opacity: '0.4' }, { opacity: 1 }]);
     assert.equal(cleared, false);
     setAnimatedVisibility(element, false, { onHidden: () => { cleared = true; } });
     animations[3].onfinish();
@@ -196,7 +242,7 @@ test('homepage card count and resumed mentor timer match the current library', (
   const adminScript = read('assets/admin.js');
   assert.match(homepage, /<strong>350<\/strong><span>built-in cards<\/span>/);
   const loadSessionBody = adminScript.slice(adminScript.indexOf('async function loadSession'), adminScript.indexOf('function engineerLink'));
-  assert.match(loadSessionBody, /if \(activeSession\.timer_running\) startLocalTimer\(\)/);
+  assert.match(loadSessionBody, /if \(activeSession\.timer_running && !activeSession\.paused\) startLocalTimer\(\)/);
   const addCustomCardBody = adminScript.slice(adminScript.indexOf('function addCustomCard'), adminScript.indexOf('function exportCustomCards'));
   assert.match(addCustomCardBody, /if \(!target \|\| !isOneOrTwoWords\(target\)/);
   assert.match(addCustomCardBody, /if \(!explanation\)/);
@@ -220,6 +266,47 @@ test('mentor words are hidden in markup by default and live selectors exist', ()
   assert.match(html, /id="liveMode"/);
   assert.match(html, /id="liveDifficulty"/);
   assert.match(html, /id="applyChallenge"/);
+});
+
+test('new session saves notes before returning to setup and retains sign-in', async () => {
+  const script = read('assets/admin.js');
+  const source = script.slice(script.indexOf('async function beginNewSession'), script.indexOf('function escapeCsvRows'));
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, { value: '', textContent: '', reset() {}, focus() {} });
+    return elements.get(id);
+  };
+  element('mentorNotes').value = 'Final note';
+  const ended = { id: 'old', status: 'ended', review: { notes: '' } };
+  let fail = true;
+  let shown, url;
+  const context = vm.createContext({
+    activeSession: ended, adminToken: 'old-token', mentorCardView: 'full',
+    passageDraftDirty: false, readingFeedbackKey: null, readingRenderedKey: '',
+    async saveReadingFeedback() {},
+    usedCardIds: new Set(['old-card']), $: element,
+    async patchSession(patch) {
+      if (fail) throw new Error('Saving failed');
+      ended.review = patch.review;
+    },
+    stopLocalTimer() {}, stopSessionRefresh() {},
+    history: { replaceState(_state, _title, value) { url = value; } },
+    showOnly(panel) { shown = panel; }
+  });
+  vm.runInContext(source, context);
+  await assert.rejects(context.beginNewSession(), /Saving failed/);
+  assert.equal(context.activeSession, ended);
+  assert.equal(shown, undefined);
+  fail = false;
+  await context.beginNewSession();
+  assert.equal(ended.review.notes, 'Final note');
+  assert.equal(ended.status, 'ended');
+  assert.equal(context.activeSession, null);
+  assert.equal(context.adminToken, '');
+  assert.equal(context.usedCardIds.size, 0);
+  assert.equal(shown, 'setupPanel');
+  assert.equal(url, 'admin.html');
+  assert.doesNotMatch(source, /signOut|localStorage\.removeItem/);
 });
 
 test('mentor can reveal only forbidden words without exposing the target', () => {
@@ -273,8 +360,16 @@ test('mentor can reveal only forbidden words without exposing the target', () =>
   vm.runInContext('activeSession = { ...activeSession, card_index: 2 }; renderSession();', context);
   assert.equal(hidden('revealedCard'), true, 'A new card must be hidden by default.');
   assert.equal(element('toggleForbidden').attributes['aria-pressed'], 'false');
+  click('toggleWords');
+  vm.runInContext('activeSession = { ...activeSession, current_card: { ...activeSession.current_card, card_visible: false } }; renderSession({ preserveEdits: true });', context);
+  assert.equal(hidden('revealedCard'), false, 'Hiding the mentee card must not close the mentor preview.');
+  assert.equal(hidden('cardTarget'), false);
+  assert.equal(element('toggleMenteeCard').textContent, 'Show Taboo card');
+  assert.equal(element('toggleMenteeCard').attributes['aria-pressed'], 'false');
+  assert.equal(element('tabooVisibility').textContent, 'Hidden from mentee');
   vm.runInContext("activeSession = { ...activeSession, phase: 'waiting' }; renderSession();", context);
   assert.equal(element('toggleForbidden').disabled, true);
+  assert.equal(element('toggleMenteeCard').disabled, true);
 });
 
 test('new sessions wait for the mentor and show a personalised engineer greeting', () => {
@@ -306,7 +401,11 @@ test('engineer rules, card, clue, timer visibility and flip animation are wired'
   const v1Upgrade = read('supabase/upgrade-v2.sql');
   const migration = read('supabase/upgrade-live-controls.sql');
 
-  assert.match(engineerHtml, /class="waiting-rules"/);
+  assert.match(engineerHtml, /class="activity-rules"/);
+  const welcome = engineerHtml.slice(engineerHtml.indexOf('<section id="engineerWaiting"'), engineerHtml.indexOf('<section id="engineerIntroduction"'));
+  assert.doesNotMatch(welcome, /Quick rules|forbidden|first card|first word/);
+  const introduction = engineerHtml.slice(engineerHtml.indexOf('<section id="engineerIntroduction"'), engineerHtml.indexOf('<section id="engineerGame"'));
+  assert.doesNotMatch(introduction, /id="engineerTimer|id="engineerScore|id="menteePassage/);
   assert.match(engineerHtml, /id="engineerCard" class="engineer-taboo-card"/);
   assert.match(engineerHtml, /id="engineerClue"/);
   assert.match(adminHtml, /id="toggleClue"/);
@@ -384,8 +483,69 @@ test('timer shortcuts start, add time in order, and reject invalid input', async
   assert.equal(state.card_index, 2);
   assert.equal(state.timer_remaining, 30);
   assert.equal(state.timer_running, true);
+  assert.equal(state.current_card.card_visible, true, 'Each newly drawn card is shown to the mentee.');
   await tick();
   assert.equal(state.timer_remaining, 29, 'An old card tick must not stop the new timer.');
+});
+
+test('session pause invalidates queued timer ticks, prepares privately and recovers after failure', async () => {
+  let state = {
+    id: 'test', activity: 'taboo', status: 'active', card_index: 1, pause_revision: 0,
+    paused: false, timer_running: true, timer_seconds: 90, timer_remaining: 24,
+    current_card: { target: 'Word', timer_visible: true }
+  };
+  const intervals = new Map();
+  const calls = [];
+  let nextInterval = 0;
+  let rejectPause = false;
+  const client = {
+    async rpc(name, parameters) {
+      calls.push({ name, parameters });
+      if (name === 'admin_set_session_paused') {
+        if (rejectPause) return { error: { message: 'Pause was rejected' } };
+        assert.equal(parameters.p_expected_pause_revision, state.pause_revision);
+        const paused = parameters.p_paused;
+        state = {
+          ...state, paused, pause_revision: state.pause_revision + 1,
+          resume_timer_running: paused ? state.timer_running : false,
+          timer_running: !paused && state.resume_timer_running
+        };
+      } else if (name === 'admin_patch_game_session') {
+        assert.equal(parameters.p_patch._pause_revision, state.pause_revision);
+        state = { ...state, ...parameters.p_patch };
+      } else assert.equal(name, 'admin_get_game_session');
+      return { data: state, error: null };
+    }
+  };
+  const context = vm.createContext({
+    client, initialState: state, document: { getElementById: () => ({ textContent: '' }) },
+    setInterval(callback) { intervals.set(++nextInterval, callback); return nextInterval; },
+    clearInterval(id) { intervals.delete(id); }
+  });
+  const script = read('assets/admin.js').replace(/^import .*;\r?\n/gm, '').replace(/\ninit\(\);\s*$/, '');
+  vm.runInContext(`${script}
+    supabaseClient = client; activeSession = initialState; adminToken = 'test';
+    renderSession = () => {}; startLocalTimer();
+  `, context);
+  const staleTick = [...intervals.values()][0];
+  await Promise.all([staleTick(), context.toggleSessionPause()]);
+  assert.equal(state.paused, true);
+  assert.equal(state.timer_remaining, 24);
+  assert.equal(state.resume_timer_running, true);
+  assert.equal(intervals.size, 0);
+  assert.deepEqual(calls.map(call => call.name), ['admin_set_session_paused']);
+  await context.useTimerSeconds(10);
+  assert.equal(state.timer_remaining, 10);
+  assert.equal(state.timer_running, false);
+  assert.equal(intervals.size, 0);
+  await context.toggleSessionPause();
+  assert.equal(state.timer_running, true);
+  assert.equal(intervals.size, 1);
+  rejectPause = true;
+  await assert.rejects(context.toggleSessionPause(), { message: 'Pause was rejected' });
+  assert.equal(state.paused, false);
+  assert.equal(intervals.size, 1, 'A failed pause restores the authoritative running timer.');
+  assert.equal(calls.at(-1).name, 'admin_get_game_session');
 });
 
 test('engineer result submission waits for the mentor and prevents duplicate clicks', async () => {
@@ -424,7 +584,7 @@ test('engineer result submission waits for the mentor and prevents duplicate cli
     },
     window: { addEventListener() {} }, location: { search: '?s=11111111-1111-4111-8111-111111111111' },
     URLSearchParams, THEME_LABELS: {}, DIFFICULTY_LABELS: {}, fitTextToWidth() {}, formatTimer: () => '01:30',
-    client, updateTimerAlert, setAnimatedVisibility(element, visible) { element.classList.toggle('is-hidden', !visible); },
+    client, sessionStorage: { getItem: () => 'dismissed' }, updateTimerAlert, connectSessionPresence: () => () => {}, setAnimatedVisibility(element, visible) { element.classList.toggle('is-hidden', !visible); },
     celebrate() { celebrations += 1; }
   });
   const script = read('assets/engineer.js').replace(/^import .*;\r?\n/gm, '').replace(/\ninit\(\);\s*$/, '');
@@ -478,8 +638,8 @@ test('engineer timer counts between updates and resynchronizes when paused or di
     },
     window: { addEventListener() {} }, location: { search: '?s=11111111-1111-4111-8111-111111111111' },
     URLSearchParams, THEME_LABELS: {}, fitTextToWidth() {}, formatTimer,
-    Date: { now: () => now }, updateTimerAlert, setAnimatedVisibility(element, visible) { element.classList.toggle('is-hidden', !visible); },
-    celebrate() {},
+    Date: { now: () => now }, sessionStorage: { getItem: () => 'dismissed' }, updateTimerAlert, setAnimatedVisibility(element, visible) { element.classList.toggle('is-hidden', !visible); },
+    celebrate() {}, clearTimeout() {},
     client: { async rpc() { return { error: { message: 'Offline' } }; } }
   });
   const script = read('assets/engineer.js').replace(/^import .*;\r?\n/gm, '').replace(/\ninit\(\);\s*$/, '');

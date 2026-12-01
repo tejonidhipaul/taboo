@@ -11,6 +11,61 @@ export async function createSupabaseClient() {
   });
 }
 
+export function trackServiceConnection(onStatus, onRecover) {
+  let active = true;
+  let offline = navigator.onLine === false;
+  let reachable = false;
+  let subscribed = false;
+  let previousStatus;
+  const notify = () => {
+    if (!active) return;
+    const status = offline || navigator.onLine === false
+      ? 'offline'
+      : !reachable ? 'reconnecting' : subscribed ? 'connected' : 'polling';
+    if (status === previousStatus) return;
+    previousStatus = status;
+    onStatus(status);
+  };
+  const handleOffline = () => {
+    if (!active) return;
+    offline = true;
+    reachable = false;
+    notify();
+  };
+  const handleOnline = () => {
+    if (!active) return;
+    offline = navigator.onLine === false;
+    reachable = false;
+    notify();
+    if (active) onRecover();
+  };
+  window.addEventListener('offline', handleOffline);
+  window.addEventListener('online', handleOnline);
+  notify();
+  return {
+    succeeded() {
+      if (!active) return;
+      reachable = !offline && navigator.onLine !== false;
+      notify();
+    },
+    failed() {
+      if (!active) return;
+      reachable = false;
+      notify();
+    },
+    realtime(status) {
+      if (!active) return;
+      subscribed = status === 'SUBSCRIBED';
+      notify();
+    },
+    dispose() {
+      active = false;
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    }
+  };
+}
+
 export function randomToken(bytes = 32) {
   const values = new Uint8Array(bytes);
   crypto.getRandomValues(values);
@@ -30,14 +85,52 @@ export function updateTimerAlert(element, totalSeconds, remaining, running) {
   element.classList.toggle('timer-ended', timed && remaining <= 0);
 }
 
+export function connectSessionPresence(client, sessionId, role, onStatus, onError) {
+  let active = true;
+  const channel = client.channel(`session:${sessionId}:presence`);
+  const sync = () => {
+    if (!active) return;
+    const connected = Object.values(channel.presenceState())
+      .some((entries) => entries.some((entry) => entry.role === 'mentee'));
+    onStatus(connected ? 'connected' : 'waiting');
+  };
+  channel.on('presence', { event: 'sync' }, sync).subscribe(async (status) => {
+    if (!active) return;
+    if (status === 'SUBSCRIBED') {
+      if (role === 'mentee') {
+        try {
+          const result = await channel.track({ role: 'mentee' });
+          if (active && result !== 'ok') throw new Error('Could not share mentee connection status.');
+        } catch (error) {
+          if (active) onError(error);
+        }
+      } else sync();
+    } else {
+      onStatus('unavailable');
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        onError(new Error('Live connection status is unavailable. Reconnecting…'));
+      }
+    }
+  });
+  return async () => {
+    active = false;
+    try {
+      const result = await client.removeChannel(channel);
+      if (result !== 'ok') throw new Error('Could not close the session presence connection.');
+    } catch (error) { onError(error); }
+  };
+}
+
 const visibilityTransitions = new WeakMap();
 
 export function setAnimatedVisibility(element, visible, { immediate = false, onHidden, expand = false } = {}) {
   const previous = visibilityTransitions.get(element);
   const wasVisible = previous ? previous.visible : !element.classList.contains('is-hidden');
   if (!immediate && wasVisible === visible) return;
-  const currentStyle = expand && previous && !immediate ? window.getComputedStyle(element) : null;
-  const interrupted = currentStyle ? { height: currentStyle.height, opacity: currentStyle.opacity } : null;
+  const currentStyle = previous && !immediate ? window.getComputedStyle(element) : null;
+  const interrupted = currentStyle
+    ? { ...(expand ? { height: currentStyle.height } : {}), opacity: currentStyle.opacity }
+    : null;
   previous?.animation?.cancel();
   visibilityTransitions.delete(element);
   element.setAttribute('aria-hidden', String(!visible));

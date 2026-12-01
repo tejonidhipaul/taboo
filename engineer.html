@@ -5,14 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Engineer game screen for Say It!">
   <title>Say It! · Live challenge</title>
-  <link rel="stylesheet" href="assets/styles.css?v=2026112710">
+  <link rel="stylesheet" href="assets/styles.css?v=2026120109">
 </head>
 <body class="engineer-body">
-  <header class="engineer-top"><a class="wordmark light" href="index.html"><span class="brand-mark small">SI</span><span>Say It!</span></a><span id="engineerConnection" class="connection-pill">Connecting…</span></header>
+  <header class="engineer-top"><a class="wordmark light" href="index.html"><span class="brand-mark small">SI</span><span>Say It!</span></a><span id="engineerConnection" class="connection-pill" role="status" aria-live="polite">Reconnecting</span></header>
   <main class="engineer-shell">
+    <div id="engineerActivityArea" class="engineer-activity-area">
     <section id="engineerLoading" class="engineer-message"><div class="spinner light"></div><h1>Joining your session…</h1><p>Keep this tab open. Your mentor controls the challenge.</p></section>
     <section id="engineerError" class="engineer-message is-hidden"><p class="eyebrow">Unable to join</p><h1 id="engineerErrorTitle">Session not found</h1><p id="engineerErrorText">Check the link with your mentor.</p></section>
-    <section id="engineerWaiting" class="engineer-message engineer-waiting is-hidden"><div class="waiting-pulse" aria-hidden="true"><span></span></div><p class="eyebrow">You’re connected</p><h1 id="waitingGreeting">Welcome!</h1><p id="waitingName">Your mentor will start the first card when ready.</p><p class="waiting-tip">Keep this screen open. Your first word will appear automatically.</p><div class="waiting-rules"><h2 id="waitingRulesTitle">Quick rules</h2><ul><li>Describe the large word on your card without saying it.</li><li>Do not use any of the forbidden words shown below it.</li><li>Do not spell or translate the word; explain it in your own words.</li><li>When your mentor guesses, select Guessed. If you say a forbidden word, select Taboo.</li></ul></div></section>
+    <section id="engineerWaiting" class="engineer-message engineer-waiting is-hidden"><div class="waiting-pulse" aria-hidden="true"><span></span></div><p class="eyebrow">Your mentoring session</p><h1 id="waitingGreeting">Welcome!</h1><p id="waitingName">Your mentor will start an activity when ready.</p><p class="waiting-tip">Keep this screen open. Your next activity will appear here.</p></section>
+    <section id="engineerIntroduction" class="engineer-message engineer-introduction is-hidden" aria-labelledby="introductionTitle">
+      <p class="eyebrow">Before you begin</p><h1 id="introductionTitle" tabindex="-1">Taboo</h1>
+      <div id="tabooIntroduction" class="activity-rules">
+        <p>Describe the word. Help your mentor guess it.</p>
+        <ul><li>Describe the large word without saying it or any of the forbidden words.</li><li>Do not spell or translate the word; explain it in your own words.</li><li>When your mentor guesses, select <strong>Guessed</strong>. If you say a forbidden word, select <strong>Taboo</strong>.</li></ul>
+      </div>
+      <div id="readingIntroduction" class="activity-rules is-hidden">
+        <p>Read aloud and practise clear, comfortable speech.</p>
+        <ul><li>Read the passage aloud at a comfortable pace.</li><li>Follow any sentence your mentor highlights.</li><li>Look for your mentor's pacing cues and listen to their guidance.</li></ul>
+      </div>
+      <button id="continueActivity" class="btn btn-accent btn-large" type="button">Continue</button>
+      <p id="introductionStorageWarning" class="introduction-storage-warning" role="status"></p>
+    </section>
     <section id="engineerGame" class="engineer-game is-hidden">
       <div class="engineer-meta"><span id="engineerTheme" class="pill light-pill">Everyday English</span><div id="engineerTimerCell" class="engineer-timer is-hidden"><small>Time</small><strong id="engineerTimer">01:30</strong></div></div>
       <article id="engineerCard" class="engineer-taboo-card">
@@ -22,13 +36,23 @@
         <div id="engineerForbidden" class="engineer-forbidden"></div>
         <section id="engineerClue" class="engineer-clue-container is-hidden" aria-live="polite"><div class="engineer-clue"><strong>Hint</strong><p id="engineerClueText"></p></div></section>
       </article>
+      <section id="engineerHiddenCard" class="engineer-message is-hidden" role="status"><h2>Card hidden</h2><p>Your mentor will show the card when ready.</p></section>
       <div id="engineerActions" class="engineer-actions celebration-anchor"><button id="engineerGuessed" class="btn btn-accent" type="button">Guessed</button><button id="engineerTaboo" class="btn btn-danger" type="button">Taboo</button></div>
       <p id="engineerActionStatus" class="engineer-action-status" role="status" aria-live="polite"></p>
       <div id="engineerFooter" class="engineer-footer"><div><small>Round</small><strong id="engineerRound">1</strong></div><div><small>Correct</small><strong id="engineerScore">0</strong></div></div>
     </section>
+    <section id="engineerReading" class="engineer-reading is-hidden" aria-label="Reading aloud">
+      <p class="eyebrow">Reading aloud</p>
+      <div class="reading-cue-slot"><p id="menteeReadingCue" class="reading-cue" role="status" aria-live="polite" aria-atomic="true"></p></div>
+      <div class="reading-stage">
+        <h1 id="menteeReadingWaiting" role="status">Your mentor is choosing a passage.</h1>
+        <div id="menteeReadingContent" class="is-hidden"><h1 id="menteeReadingTitle"></h1><article id="menteePassage" class="reading-passage"></article></div>
+      </div>
+    </section>
     <section id="engineerEnded" class="engineer-message is-hidden"><p class="eyebrow">Session complete</p><h1>Well done!</h1><p>Your mentor has ended this challenge.</p></section>
+    </div>
   </main>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script type="module" src="assets/engineer.js?v=2026112710"></script>
+  <script type="module" src="assets/engineer.js?v=2026120111"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@ A real-time, Taboo-style communication game for one-to-one mentoring with suppor
 - Engineers now land on a waiting screen instead of seeing the first card immediately.
 - The waiting screen greets the engineer by name.
 - The mentor console has a visible engineer-link field and a dedicated **Start session** button.
+- A green **Mentee · Connected** badge beside the launch controls uses Supabase Realtime Presence. It updates when a mentee joins or leaves; abrupt disconnects may take a short timeout to register. If the mentor loses Realtime, the badge reports that connection status is unavailable.
 - The first card is sent only when the mentor selects **Start session**.
 - The library now contains 350 cards: 200 from the supplied Taboo PDF, 50 Esko products, 50 technical terms, and 50 customer challenges.
 - Every target and forbidden entry is limited to one or two words.
@@ -18,6 +19,7 @@ A real-time, Taboo-style communication game for one-to-one mentoring with suppor
 - Running timers pulse during the last five seconds and signal when time is up; reduced-motion preferences are respected.
 - Engineers can select **Guessed** or **Taboo** to score the current card and move on while the mentor console is open.
 - The live mentor console uses a tighter layout to reduce scrolling.
+- After ending a session, **New session** returns to setup without signing out. Any unsaved mentor notes are saved before leaving the ended session; creating the next session generates a fresh link and keeps the previous session's data.
 
 ## What changed in v2.0
 
@@ -30,12 +32,61 @@ A real-time, Taboo-style communication game for one-to-one mentoring with suppor
 
 The package also retains custom cards and CSV import/export, live timer and score controls, observations, mentor notes, CSV session summaries, Realtime notifications and polling fallback.
 
+## Welcome and activity introductions
+
+The mentee first sees a personalized, activity-neutral welcome: **Your mentor will start an activity when ready.** No Taboo rules or activity picker appear on that screen.
+
+When the mentor starts Taboo or selects Reading aloud, the mentee sees a short introduction for that activity with a **Continue** button. Introductions contain no timer, scores, cards or passages. Continue reveals the latest activity view, not a snapshot from when the introduction opened. If the mentor has not shown a passage/card yet, the usual hidden/waiting view appears.
+
+Each introduction is dismissed once per activity per session, remembered across reloads in the same browser tab. New cards/passages and returning to an acknowledged activity do not repeat it; another session link has separate flags. If browser storage is blocked, a warning is logged/displayed and dismissal lasts only for the current page.
+
+Activity switching stops the Taboo timer. Continue never starts it or signals readiness to the mentor; explicit mentor timer controls remain unchanged. Session Pause always blanks introductions too, and ending a session takes precedence. These are local presentation changes and require no additional database migration beyond the existing app migrations.
+
+## Reading aloud
+
+The live console's **Activity** selector switches between Taboo and Reading aloud on the same mentee link. Switching stops the Taboo timer and preserves its card and scores; normally returning to Taboo leaves the timer stopped until you start it again. A pending mentee result is settled once before switching. The separate session-wide Pause/Resume control below preserves the timer's pre-pause running intent.
+
+1. Select **Reading aloud**, then choose one of the 10 supplied pronunciation-workbook passages, from beginner to advanced, or paste your own title and text.
+2. Select **Use this passage**. The mentor can always read the selected passage. Workbook pronunciation focus and challenge words appear only in the mentor view.
+3. Select **Show passage** to publish it. Entering Reading or replacing a passage starts hidden. Editing the input fields does not change the selected live text.
+4. Select a sentence in the mentor preview to highlight it on both screens; **Clear highlight** removes the selection. **Center on mentee screen**, above the selected passage, scrolls the highlighted sentence into the center of the mentee's view (within page scroll limits), even if it is already visible. Highlighting alone never requests scrolling. The button requires a shown passage, a highlight and an unpaused session; repeated presses work independently. Scrolling is smooth unless reduced motion is enabled. Requests expire after 10 seconds and are not replayed on joining/reconnecting.
+5. Optionally send **Slow down**, **Pause at punctuation**, or **Good pace**. A gentle cue appears briefly in a sticky strip that stays visible while the mentee scrolls through the passage, without jumping their reading position or making sound. Old cues are not replayed on joining/reconnecting.
+6. Save private clarity, pronunciation and pacing assessments and passage notes. Feedback is also saved before replacing a passage, switching activities, ending the session or creating a new one; a failed save prevents leaving. CSV summaries include saved per-passage feedback separately from Taboo scores. Draft feedback must be saved before exporting.
+
+Feedback is optional: **Needs practice** means frequent support is needed; **Developing** means occasional support; **Clear and consistent** means understandable throughout. **Not assessed** is not a low score. Coach intelligibility, not removal of regional accents.
+
+If another mentor tab changes the selected passage while you have unsaved feedback, your fields are preserved instead of being assigned to the wrong passage. Copy that feedback before using **Load current passage feedback**; discarding it requires confirmation.
+
+Custom titles support 1-160 characters, passages 1-20000 characters (up to 2000 sentences), and reading notes up to 5000 characters. Custom passages are stored with the current session, not in a reusable library; ending the session does not automatically delete them. Unused editor drafts remain in the current page until selected and are lost on reload; a browser warning protects unsaved work where supported.
+
+Only the selected, shown passage is returned in public session state. Private feedback, workbook guidance and hidden passages are omitted. Hiding text cannot revoke a passage a mentee has already seen. Built-in workbook assets are distributed with the static site and are inspectable, so mentor-only guidance is not confidential storage. Do not paste customer secrets or other confidential material.
+
+There is no reading timer, recording, microphone access, automatic speech grading, retell mode or comprehension quiz.
+
+## Show or hide content for the mentee
+
+- **Taboo:** use **Hide Taboo card / Show Taboo card** in the **Mentee view** row. This does not change the mentor's own View words / View forbidden words preview controls.
+- **Reading:** use **Show passage / Hide passage** beside the reading heading. The mentor's selected passage remains visible.
+- Both controls show a **Visible to mentee / Hidden from mentee** status. Hiding a Taboo card also hides its hint and disables mentee result buttons; the timer keeps its existing behavior. Every new Taboo card is automatically shown.
+- Hidden card content is omitted from public session state. Hiding cannot revoke something already seen, and the bundled built-in library is still a public static asset.
+
+## Pause for conversation or private preparation
+
+- **Pause session** gently fades the entire mentee activity area to a blank background. Only the logo and service-connection badge remain; there is no pause message, card, passage, timer, score or active result button.
+- The mentor can privately change activities, prepare another card/passage, adjust the stopped timer, highlight sentences and save notes/feedback. Scoring and live coaching cues are unavailable while paused. Existing Show/Hide controls remain separate; they cannot reveal activity during a session pause.
+- **Resume session** reveals the currently selected card or passage, even if its Show/Hide flag was hidden. Select a passage or prepare the first card before resuming.
+- A Taboo timer restarts only if it was running before Pause. The same card retains its remaining time; preparing a new card resets to its configured duration. Reading never starts a timer. An accepted pre-pause mentee result is processed once; new results are rejected while paused.
+- Paused public state omits activity content, timers, scores and pending outcomes. Previously viewed content cannot be revoked. Fade-out lasts `180ms`; initial paused loads and reduced-motion preferences hide immediately.
+- Both screens report their own service connection: **Connected**, **Connected · polling fallback**, **Reconnecting** or **Offline**. Successful requests can keep the session working when Realtime is unavailable. The mentor's separate **Mentee · Connected** presence badge is unchanged.
+- Connection loss disables mentee results until state is refreshed. An offline mentee cannot receive a new remote pause or resume until connectivity returns; an already paused screen stays blank during reconnection.
+
 ## Project files
 
 - `index.html` — landing and engineer-link join page
 - `admin.html` — authenticated mentor console
 - `engineer.html` — login-free engineer screen
 - `assets/` — styles, scripts and 350-card library
+- `UI-DESIGN.md` — current colors, typography, screen layouts and animations
 - `card-library-v2.1.0.csv` — complete, auditable card list
 - `cards.v2.1.0.json` — structured card data
 - `netlify/functions/config.mjs` — exposes only the browser-safe Supabase URL and publishable key
@@ -43,13 +94,22 @@ The package also retains custom cards and CSV import/export, live timer and scor
 - `supabase/upgrade-v2.sql` — duplicate convenience copy for an existing v1 project
 - `supabase/upgrade-live-controls.sql` — targeted RPC update for existing v2.1 projects
 - `supabase/upgrade-mentee-controls.sql` — adds engineer scoring and includes the live clue/timer public-state update
+- `supabase/upgrade-reading.sql` — adds reading state, activity switching and protected reading RPCs
+- `supabase/upgrade-session-pause.sql` — adds session-wide Pause/Resume, private preparation and stale-timer protection
+- `supabase/upgrade-reading-focus.sql` — adds mentor-requested highlighted-sentence centering; apply last
+- `assets/reading-passages.js` — the 10 supplied workbook passages and mentor guidance
+- `assets/reading.js` — sentence rendering and coaching cue helpers shared by both screens
 - `tests/` — local validation tests
 
 ## Update an existing v2.1 project
 
 In Supabase SQL Editor, run the complete `supabase/upgrade-mentee-controls.sql`. It preserves existing sessions, enables the tailored clues and timer update, and removes the difficulty label from public session state; you do not need to run `upgrade-live-controls.sql` separately. Run it again if you applied an earlier version. Then deploy the updated files and hard-refresh both game screens. Do **not** rerun the full `schema.sql` on an existing installation, and do not run `upgrade-live-controls.sql` after the mentee-controls migration, because it replaces the public-state function.
 
-For a fresh install, run `supabase/schema.sql` followed by `supabase/upgrade-mentee-controls.sql`. When upgrading from v1, run `supabase/upgrade-v2.sql` followed by `supabase/upgrade-mentee-controls.sql`.
+**Run `supabase/upgrade-reading.sql` after the mentee-controls migration, then `supabase/upgrade-session-pause.sql`, then `supabase/upgrade-reading-focus.sql`, before deploying the updated website.** They preserve existing rows and default existing sessions to unpaused Taboo. Each is safe to rerun individually. Do not run older migrations afterward: they replace guarded RPCs and public-state filtering.
+
+If you already applied an earlier reading migration, rerun its updated version first to enable the Taboo show/hide RPC, then apply `supabase/upgrade-session-pause.sql` and `supabase/upgrade-reading-focus.sql`. If the current pause migration is already installed, only `supabase/upgrade-reading-focus.sql` is needed. Deploy the updated website and refresh both screens together.
+
+For a fresh install, run `supabase/schema.sql`, then `supabase/upgrade-mentee-controls.sql`, then `supabase/upgrade-reading.sql`, then `supabase/upgrade-session-pause.sql`, then `supabase/upgrade-reading-focus.sql`. When upgrading from v1, use `supabase/upgrade-v2.sql` instead of `supabase/schema.sql`, followed by those same four migrations in order.
 
 ## A. Upgrade an older v1 Say It! site
 
@@ -57,7 +117,7 @@ Do these steps in order so the new authenticated code and database functions swi
 
 1. **Back up if desired.** In Supabase, use Table Editor to export `game_sessions`. The upgrade does not drop that table or delete rows.
 2. Open **Supabase → SQL Editor → New query**.
-3. Run the entire contents of `supabase/upgrade-v2.sql`, then run `supabase/upgrade-mentee-controls.sql`. A successful run normally ends with “Success. No rows returned.”
+3. Run the entire contents of `supabase/upgrade-v2.sql`, then `supabase/upgrade-mentee-controls.sql`, then `supabase/upgrade-reading.sql`, then `supabase/upgrade-session-pause.sql`, then `supabase/upgrade-reading-focus.sql`. A successful run normally ends with “Success. No rows returned.”
 4. Open **Supabase → Authentication → Users → Add user**.
 5. Enter the mentor email and a strong password. Select **Auto Confirm User** (wording can vary) so the account can sign in immediately.
 6. For a single-mentor site, disable public registration under **Authentication → Providers → Email** by turning off **Allow new users to sign up**. The game has no sign-up screen, but disabling registration is the stronger setting.
@@ -73,7 +133,7 @@ Existing v1 sessions have no mentor owner. They remain in the table for history,
 ### 1. Create and configure Supabase
 
 1. Create a project at Supabase.
-2. In **SQL Editor**, run all of `supabase/schema.sql`, then run all of `supabase/upgrade-mentee-controls.sql`.
+2. In **SQL Editor**, run all of `supabase/schema.sql`, then `supabase/upgrade-mentee-controls.sql`, then `supabase/upgrade-reading.sql`, then `supabase/upgrade-session-pause.sql`, then `supabase/upgrade-reading-focus.sql`.
 3. In **Authentication → Users**, add the mentor’s email/password account and auto-confirm it.
 4. Under **Authentication → Providers → Email**, disable **Allow new users to sign up** when only invited mentors should have access.
 5. In **Project Settings → Data API**, copy the Project URL. It must look like `https://xxxx.supabase.co` with nothing after `.co`.
@@ -100,13 +160,16 @@ This project includes a Netlify Function, so use a Git-connected Netlify site (r
 3. Create a session and copy the engineer link.
 4. Open the engineer link in another incognito window or on a phone.
 5. Confirm the engineer sees a personalised waiting screen and no card.
-6. Select **Start session** in the mentor console and confirm the first card appears automatically.
+6. Select **Start session** in the mentor console and confirm the mentee sees the Taboo introduction. Select **Continue** to reveal the first card. Reload and confirm the introduction does not repeat for this session in the same tab.
 7. Confirm the mentor console says **Words are hidden**, then check that **View forbidden words** shows no target or model explanation. Try **View words** and **Hide words**.
 8. Change the live theme and difficulty, then click **Apply & show next card**. The engineer view should update without a new link.
 9. Test timer, Correct/Skip/Taboo, notes and CSV export.
 10. Confirm the mentor can show/hide a clue and the engineer timer; draw another card and confirm the clue resets while timer visibility persists.
 11. With the mentor console open, select **Guessed** and then **Taboo** on the engineer screen. Confirm each result updates the corresponding mentor score and advances the card.
 12. Confirm the timer starts hidden and the difficulty is not shown to the engineer. Select **30s**, then **20s** while it is running; the timer should appear and gain 20 seconds. Test a custom duration, and hide and show the timer again.
+13. Switch to Reading aloud on the same link and confirm the timer stops. The mentee sees the Reading introduction once, without a timer. Select **Continue**, then select a workbook passage and confirm it is hidden from the mentee until **Show passage**. Highlight a sentence, send a cue, hide the passage, and try a pasted passage.
+14. Save reading feedback, return to Taboo and check its preserved card/score and paused timer. Export CSV and confirm private reading feedback is included only in the mentor's export.
+15. Start a timer, pause the session, and confirm the mentee activity area is blank while its header remains. Prepare another card or reading passage privately, then resume. Verify only a previously running Taboo timer restarts, Reading stays untimed, and offline/reconnection badges are not overwritten by activity updates.
 
 The mentor console must remain open and connected to process engineer results and choose the next card, including custom cards stored in that browser. Until it does, the engineer screen displays a waiting message and disables both result buttons.
 

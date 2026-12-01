@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Mentor console for Say It!">
   <title>Say It! · Mentor console</title>
-  <link rel="stylesheet" href="assets/styles.css?v=2026112710">
+  <link rel="stylesheet" href="assets/styles.css?v=2026120108">
 </head>
 <body class="app-body">
   <header class="topbar">
@@ -71,8 +71,8 @@
 
     <section id="livePanel" class="is-hidden">
       <div class="session-head">
-        <div><p class="eyebrow">Live mentoring session</p><h1 id="liveTitle">Session</h1><p id="connectionStatus" class="status-line" aria-live="polite">Connected</p></div>
-        <div class="session-head-actions"><button id="endSession" class="btn btn-danger" type="button">End session</button></div>
+        <div><p class="eyebrow">Live mentoring session</p><h1 id="liveTitle">Session</h1><p id="connectionStatus" class="status-line" aria-live="polite">Changes save automatically</p><span id="mentorServiceConnection" class="service-connection" role="status" aria-live="polite">Service · Reconnecting</span></div>
+        <div class="session-head-actions"><span id="sessionPauseStatus" class="pill is-hidden" role="status">Session paused · mentee activity blank</span><button id="toggleSessionPause" class="btn btn-secondary" type="button" aria-pressed="false">Pause session</button><button id="newSession" class="btn btn-accent is-hidden" type="button">New session</button><button id="endSession" class="btn btn-danger" type="button">End session</button></div>
       </div>
 
       <section class="panel session-launch-panel" aria-labelledby="engineerLinkLabel">
@@ -86,16 +86,62 @@
           <p id="engineerLinkHelp" class="microcopy">The engineer sees a personalised waiting screen until you start the session.</p>
         </div>
         <div class="session-start-wrap">
+          <span id="menteeConnection" class="mentee-connection" role="status" aria-live="polite">Mentee · checking connection…</span>
           <span id="launchStatus" class="launch-status" aria-live="polite">Waiting to start</span>
           <button id="startSession" class="btn btn-accent btn-large" type="button">Start session</button>
         </div>
       </section>
 
-      <div class="control-grid">
+      <section class="panel activity-picker" aria-label="Activity">
+        <label for="activitySelect">Activity</label>
+        <select id="activitySelect"><option value="taboo">Taboo</option><option value="reading">Reading aloud</option></select>
+        <p class="microcopy">Use the same mentee link for both activities. Switching pauses the Taboo timer.</p>
+      </section>
+
+      <section id="mentorReading" class="panel is-hidden" aria-labelledby="readingHeading">
+        <div class="panel-title-row"><div><p class="kicker">Reading aloud</p><h2 id="readingHeading">Choose a passage</h2></div><div class="card-mentor-actions"><span id="readingVisibility" class="visibility-status" role="status">Hidden from mentee</span><button id="togglePassage" class="btn btn-accent" type="button" aria-pressed="false" aria-label="Show passage to mentee">Show passage</button></div></div>
+        <div class="reading-grid">
+          <div class="stack-form">
+            <label for="passageSelect">Workbook passage<select id="passageSelect"><option value="">Paste a custom passage</option></select></label>
+            <p id="passageDetails" class="microcopy"></p>
+            <label>Passage title<input id="readingTitle" maxlength="160" placeholder="A short title"></label>
+            <label>Passage text<textarea id="readingText" rows="8" maxlength="20000" placeholder="Paste up to 20000 characters. This draft is not shared until you select and show it."></textarea></label>
+            <button id="selectPassage" class="btn btn-primary" type="button">Use this passage</button>
+            <p class="microcopy">Edits stay private. Use this passage replaces the selected passage and hides it from the mentee.</p>
+          </div>
+          <aside>
+            <h3>Mentor pronunciation guide</h3>
+            <p class="microcopy">Aim for clear, understandable speech, not accent removal. An uninterrupted first reading is useful; send cues only when helpful.</p>
+            <ul id="readingFocus"></ul><p id="readingChallengeWords"></p>
+            <div class="button-row"><button id="clearHighlight" class="btn btn-secondary" type="button">Clear highlight</button></div>
+            <p class="microcopy">Select a sentence below to highlight it. Center on mentee screen scrolls their view only when pressed.</p>
+            <div id="readingCues" class="button-row"><button class="btn btn-secondary" type="button" data-cue="Slow down">Slow down</button><button class="btn btn-secondary" type="button" data-cue="Pause at punctuation">Pause at punctuation</button><button class="btn btn-success" type="button" data-cue="Good pace">Good pace</button></div>
+            <p id="readingActionStatus" class="microcopy" role="status" aria-live="polite"></p>
+          </aside>
+        </div>
+        <div class="panel-title-row"><h3 id="mentorPassageTitle">No passage selected</h3><button id="focusReadingSentence" class="btn btn-secondary" type="button" disabled aria-label="Center highlighted sentence on mentee screen">Center on mentee screen</button></div>
+        <article id="mentorPassage" class="reading-passage mentor-reading-passage" aria-label="Selected passage"></article>
+        <section class="reading-feedback" aria-labelledby="readingFeedbackHeading">
+          <h3 id="readingFeedbackHeading">Private reading feedback</h3>
+          <p class="microcopy">Needs practice: frequent support needed. Developing: occasional support needed. Clear and consistent: understandable throughout. Leave unassessed skills blank.</p>
+          <div class="reading-ratings">
+            <label>Clarity<select id="readingClarity"></select></label>
+            <label>Pronunciation<select id="readingPronunciation"></select></label>
+            <label>Pacing<select id="readingPacing"></select></label>
+          </div>
+          <label>Passage notes<textarea id="readingNotes" rows="3" maxlength="5000"></textarea></label>
+          <button id="saveReadingFeedback" class="btn btn-primary" type="button">Save reading feedback</button>
+          <button id="loadReadingFeedback" class="btn btn-secondary is-hidden" type="button">Load current passage feedback</button>
+          <p id="readingFeedbackStatus" class="microcopy" role="status" aria-live="polite"></p>
+        </section>
+      </section>
+
+      <div id="tabooControls" class="control-grid">
         <section class="panel live-card-panel">
+          <div class="panel-title-row"><p class="kicker">Mentee view</p><div class="card-mentor-actions"><span id="tabooVisibility" class="visibility-status" role="status">Visible to mentee</span><button id="toggleMenteeCard" class="btn btn-accent" type="button" aria-pressed="true" aria-label="Hide Taboo card from mentee">Hide Taboo card</button></div></div>
           <div class="panel-title-row"><div><p class="kicker">Mentor preview</p><h2>Current card</h2></div><div class="card-mentor-actions"><button id="toggleForbidden" class="btn btn-secondary" type="button" aria-pressed="false">View forbidden words</button><button id="toggleWords" class="btn btn-secondary" type="button" aria-pressed="false">View words</button><button id="toggleClue" class="btn btn-secondary" type="button" aria-pressed="false">Show clue</button></div></div>
           <div class="mentor-card-area"><div id="mentorWaitingCard" class="hidden-card"><span class="hidden-icon waiting-icon" aria-hidden="true">▶</span><strong>The engineer is on the waiting screen</strong><p>Share the link, wait for them to join, then select Start session above.</p></div>
-          <div id="hiddenCard" class="hidden-card is-hidden"><span class="hidden-icon" aria-hidden="true">•••</span><strong>Words are hidden</strong><p>The engineer can see the card. Reveal it only when you need to check or coach.</p></div>
+          <div id="hiddenCard" class="hidden-card is-hidden"><span class="hidden-icon" aria-hidden="true">•••</span><strong>Words are hidden</strong><p id="mentorCardHelp">The engineer can see the card. Reveal it only when you need to check or coach.</p></div>
           <div id="revealedCard" class="revealed-card is-hidden">
             <p id="cardCategory" class="pill"></p><h3 id="cardTarget">Ready?</h3><p class="forbidden-label">Do not say</p><div id="forbiddenWords" class="forbidden-list"></div>
             <div id="modelBox" class="model-box"><strong>Model explanation</strong><p id="modelExplanation"></p></div>
@@ -111,7 +157,7 @@
               <label for="customTimerSeconds">Custom time in seconds</label>
               <div class="timer-custom-row"><input id="customTimerSeconds" type="number" inputmode="numeric" min="1" max="2147483647" step="1" placeholder="Seconds"><button id="useCustomTimer" class="btn btn-secondary btn-small" type="button">Use time</button></div>
               <div class="timer-presets" aria-label="Timer shortcuts"><button id="timer30" class="btn btn-secondary btn-small" type="button">30s</button><button id="timer20" class="btn btn-secondary btn-small" type="button">20s</button><button id="timer10" class="btn btn-secondary btn-small" type="button">10s</button></div>
-              <p class="microcopy">Starts the timer and shows it to the engineer. While running, adds time.</p>
+              <p id="timerHelp" class="microcopy">Starts the timer and shows it to the engineer. While running, adds time.</p>
             </div>
             <div class="button-row"><button id="startTimer" class="btn btn-primary btn-small" type="button">Start</button><button id="pauseTimer" class="btn btn-secondary btn-small" type="button">Pause</button><button id="resetTimer" class="btn btn-ghost btn-small" type="button">Reset</button></div>
             <button id="toggleEngineerTimer" class="btn btn-secondary btn-small engineer-timer-toggle" type="button" aria-pressed="false">Show timer</button><p class="microcopy">Controls timer visibility on the engineer’s screen.</p>
@@ -126,7 +172,7 @@
       </div>
 
       <div class="lower-grid">
-        <section class="panel score-panel"><div class="panel-title-row"><div><p class="kicker">Progress</p><h2>Score</h2></div><strong id="successRate" class="rate">0%</strong></div><div class="score-grid"><article><span id="scoreCorrect">0</span><small>Correct</small></article><article><span id="scoreSkip">0</span><small>Skipped</small></article><article><span id="scoreTaboo">0</span><small>Taboo</small></article></div></section>
+        <section id="tabooScore" class="panel score-panel"><div class="panel-title-row"><div><p class="kicker">Progress</p><h2>Taboo score</h2></div><strong id="successRate" class="rate">0%</strong></div><div class="score-grid"><article><span id="scoreCorrect">0</span><small>Correct</small></article><article><span id="scoreSkip">0</span><small>Skipped</small></article><article><span id="scoreTaboo">0</span><small>Taboo</small></article></div></section>
         <section class="panel observations-panel"><p class="kicker">Quick observations</p><h2>What did you notice?</h2><div id="observationChips" class="chip-grid"><button type="button" data-note="Clear explanation">Clear explanation</button><button type="button" data-note="Strong vocabulary">Strong vocabulary</button><button type="button" data-note="Complete sentences">Complete sentences</button><button type="button" data-note="Too much jargon">Too much jargon</button><button type="button" data-note="Long pauses">Long pauses</button><button type="button" data-note="Good structure">Good structure</button></div></section>
         <section class="panel notes-panel"><div class="panel-title-row"><div><p class="kicker">Mentoring review</p><h2>Notes &amp; export</h2></div><button id="exportSummary" class="btn btn-secondary" type="button">Export CSV</button></div><textarea id="mentorNotes" rows="3" placeholder="Capture strengths, examples, and one practical action for the next session…"></textarea><div class="button-row end"><button id="saveNotes" class="btn btn-primary" type="button">Save notes</button><span id="saveStatus" class="microcopy" aria-live="polite"></span></div></section>
       </div>
@@ -137,6 +183,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script type="module" src="assets/admin.js?v=2026112710"></script>
+  <script type="module" src="assets/admin.js?v=2026120111"></script>
 </body>
 </html>
